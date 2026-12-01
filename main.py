@@ -49,8 +49,9 @@ class BreakoutRide:
     def __init__(self):
         self.closes = []          # closes, oldest first, raw price units
         self.peak = 0             # highest close since entry
-        self.entry_close = 0      # close of the bar that triggered the buy
+        self.entry_close = 0      # fill price of the buy (set when it fills)
         self.last_exit_seq = -10 ** 9
+        self.pending_buy_id = None
 
     def on_batch(self, state, batch):
         bar = state.latest.get(SYMBOL)
@@ -60,6 +61,7 @@ class BreakoutRide:
         self.closes.append(close)
         if state.warming_up:
             return []
+        self._note_fills(batch)
 
         holding = state.positions.get(SYMBOL)
         if holding is not None and holding.qty > 0:
@@ -73,14 +75,36 @@ class BreakoutRide:
         if close < previous_high:
             return []
         # New 120-bar high: buy with all cash.
-        self.entry_close = close
-        self.peak = close
+        self.pending_buy_id = state.client_id()
         return [{
             "side": "buy",
             "symbol": SYMBOL,
+            "client_id": self.pending_buy_id,
             "notional_quote_units": state.cash,
             "max_slippage_bps": MAX_SLIPPAGE_BPS,
         }]
+
+    def _note_fills(self, batch):
+        """Adopt the buy's real fill price as the entry reference.
+
+        The order is decided on one bar and fills at the next bar's open,
+        so the decision close is only an approximation; the fill price
+        the batch reports is exact, and the hard stop is measured from it.
+        """
+        if self.pending_buy_id is None:
+            return
+        for fill in batch.get("fills", []):
+            if (fill.get("client_id") == self.pending_buy_id
+                    and fill.get("status") == "filled"
+                    and fill.get("side") == "buy"):
+                self.entry_close = int(fill["price"])
+                self.peak = self.entry_close
+                self.pending_buy_id = None
+                return
+            if (fill.get("client_id") == self.pending_buy_id
+                    and fill.get("status") == "rejected"):
+                self.pending_buy_id = None
+                return
 
     def _exit_orders(self, state, close, holding):
         if close > self.peak:
